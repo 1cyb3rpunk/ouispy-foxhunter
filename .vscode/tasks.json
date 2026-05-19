@@ -4,14 +4,14 @@
 		{
 			"label": "PlatformIO: Build & Upload & Monitor",
 			"type": "shell",
-			"command": "$env:USERPROFILE\\.platformio\\penv\\Scripts\\pio.exe run --target upload --target monitor",
+			"command": "& \"$env:USERPROFILE\\.platformio\\penv\\Scripts\\pio.exe\" run --target upload --target monitor",
 			"problemMatcher": [],
 			"group": "build"
 		},
 		{
 			"label": "PlatformIO: Build",
 			"type": "shell",
-			"command": "$env:USERPROFILE\\.platformio\\penv\\Scripts\\pio.exe run",
+			"command": "& \"$env:USERPROFILE\\.platformio\\penv\\Scripts\\pio.exe\" run",
 			"problemMatcher": [],
 			"group": "build"
 		}

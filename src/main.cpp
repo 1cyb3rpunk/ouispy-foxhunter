@@ -42,6 +42,13 @@ enum class OperatingMode : uint8_t {
     TRACKING
 };
 
+// Target types
+enum class TargetType : uint8_t {
+    BLE,
+    WIFI_AP,      // WiFi Access Point (network)
+    WIFI_STATION  // WiFi Station (client device)
+};
+
 // Global variables
 OperatingMode currentMode = OperatingMode::CONFIG;
 AsyncWebServer server(80);
@@ -49,6 +56,7 @@ Preferences preferences;
 NimBLEScan* pBLEScan;
 
 String targetMAC = "";
+TargetType targetType = TargetType::BLE; // Default to BLE
 unsigned long modeSwitchScheduled = 0;
 unsigned long deviceResetScheduled = 0;
 volatile bool targetDetected = false;
@@ -79,11 +87,210 @@ static portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
 
 // BLE discovery scan (config mode)
 #define MAX_SCAN_RESULTS 30
-struct ScanResult { char mac[18]; char name[32]; int rssi; };
+struct ScanResult {
+    char mac[18];
+    char name[32];
+    int rssi;
+    uint8_t type; // 0=BLE, 1=WiFi AP, 2=WiFi Station
+    uint8_t channel; // WiFi channel (if applicable)
+};
 static ScanResult scanResults[MAX_SCAN_RESULTS];
 static int         scanResultCount  = 0;
 static volatile bool scanInProgress = false;
 static volatile bool scanComplete   = false;
+
+// WiFi scanning variables
+static volatile bool wifiScanInProgress = false;
+static volatile bool wifiStationScanActive = false;
+
+// WiFi station detection (promiscuous mode)
+struct WiFiStationInfo {
+    uint8_t mac[6];
+    uint8_t bssid[6]; // AP MAC this station is connected to
+    int8_t rssi;
+    uint8_t channel;
+    unsigned long lastSeen;
+};
+#define MAX_WIFI_STATIONS 50
+static WiFiStationInfo wifiStations[MAX_WIFI_STATIONS];
+static int wifiStationCount = 0;
+static portMUX_TYPE wifiMux = portMUX_INITIALIZER_UNLOCKED;
+
+// WiFi promiscuous mode callback for station detection
+void IRAM_ATTR wifiPromiscuousCallback(void* buf, wifi_promiscuous_pkt_type_t type) {
+    if (type != WIFI_PKT_MGMT && type != WIFI_PKT_DATA) return;
+
+    wifi_promiscuous_pkt_t *pkt = (wifi_promiscuous_pkt_t*)buf;
+    wifi_pkt_rx_ctrl_t *ctrl = &pkt->rx_ctrl;
+    uint8_t *payload = pkt->payload;
+
+    // IEEE 802.11 frame structure:
+    // Bytes 0-1: Frame Control
+    // Bytes 2-3: Duration
+    // Bytes 4-9: Address 1 (Receiver/Destination)
+    // Bytes 10-15: Address 2 (Transmitter/Source)
+    // Bytes 16-21: Address 3 (BSSID or additional address)
+
+    uint8_t *addr1 = &payload[4];  // Receiver
+    uint8_t *addr2 = &payload[10]; // Transmitter (Source)
+    uint8_t *addr3 = &payload[16]; // BSSID or routing
+
+    uint8_t frameType = payload[0] & 0x0C;
+    uint8_t frameSubtype = (payload[0] & 0xF0) >> 4;
+
+    uint8_t *stationMAC = nullptr;
+    uint8_t *apBSSID = nullptr;
+
+    // Determine station and BSSID based on frame type
+    if (type == WIFI_PKT_DATA) {
+        // Data frames: check ToDS and FromDS bits
+        uint8_t toDS = (payload[1] & 0x01);
+        uint8_t fromDS = (payload[1] & 0x02) >> 1;
+
+        if (toDS && !fromDS) {
+            // Station to AP: addr1=BSSID, addr2=station, addr3=destination
+            stationMAC = addr2;
+            apBSSID = addr1;
+        } else if (!toDS && fromDS) {
+            // AP to Station: addr1=station, addr2=BSSID, addr3=source
+            stationMAC = addr1;
+            apBSSID = addr2;
+        }
+    } else if (type == WIFI_PKT_MGMT) {
+        // Management frames: addr3 is typically BSSID
+        apBSSID = addr3;
+
+        // Probe requests: station is transmitter
+        if (frameSubtype == 4) { // Probe Request
+            stationMAC = addr2;
+            apBSSID = addr1; // May be broadcast
+        }
+        // Association/Reassociation: addr1=AP, addr2=station
+        else if (frameSubtype == 0 || frameSubtype == 2) { // Assoc/Reassoc Request
+            stationMAC = addr2;
+            apBSSID = addr1;
+        }
+    }
+
+    if (!stationMAC || !apBSSID) return;
+
+    // Ignore broadcast/multicast stations
+    if (stationMAC[0] & 0x01) return;
+
+    int8_t rssi = ctrl->rssi;
+    if (rssi == 0 || rssi < -100) return;
+
+    // Update or add station with BSSID association
+    taskENTER_CRITICAL(&wifiMux);
+    bool found = false;
+    for (int i = 0; i < wifiStationCount; i++) {
+        if (memcmp(wifiStations[i].mac, stationMAC, 6) == 0) {
+            wifiStations[i].rssi = rssi;
+            wifiStations[i].lastSeen = millis();
+            // Update BSSID if not broadcast
+            if (!(apBSSID[0] == 0xFF && apBSSID[1] == 0xFF)) {
+                memcpy(wifiStations[i].bssid, apBSSID, 6);
+            }
+            wifiStations[i].channel = ctrl->channel;
+            found = true;
+            break;
+        }
+    }
+
+    if (!found && wifiStationCount < MAX_WIFI_STATIONS) {
+        memcpy(wifiStations[wifiStationCount].mac, stationMAC, 6);
+        memcpy(wifiStations[wifiStationCount].bssid, apBSSID, 6);
+        wifiStations[wifiStationCount].rssi = rssi;
+        wifiStations[wifiStationCount].channel = ctrl->channel;
+        wifiStations[wifiStationCount].lastSeen = millis();
+        wifiStationCount++;
+    }
+    taskEXIT_CRITICAL(&wifiMux);
+}
+
+// WiFi network scanning functions
+void startWiFiNetworkScan() {
+    WiFi.mode(WIFI_AP_STA); // Enable both AP and STA for scanning
+    WiFi.scanDelete();
+    wifiScanInProgress = true;
+    WiFi.scanNetworks(true, false, false, 300); // Async scan, show hidden, passive, 300ms per channel
+    Serial.println("[WIFI SCAN] Network scan started");
+}
+
+void addWiFiScanResultsToList() {
+    int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING || n == WIFI_SCAN_FAILED) return;
+
+    for (int i = 0; i < n && scanResultCount < MAX_SCAN_RESULTS; i++) {
+        String bssid = WiFi.BSSIDstr(i);
+        bssid.toUpperCase();
+
+        // Deduplicate
+        bool exists = false;
+        for (int j = 0; j < scanResultCount; j++) {
+            if (String(scanResults[j].mac) == bssid) {
+                exists = true;
+                break;
+            }
+        }
+
+        if (!exists) {
+            ScanResult& r = scanResults[scanResultCount];
+            bssid.toCharArray(r.mac, sizeof(r.mac));
+            String ssid = WiFi.SSID(i);
+            if (ssid.length() > 0) {
+                ssid.toCharArray(r.name, sizeof(r.name));
+            } else {
+                snprintf(r.name, sizeof(r.name), "[Hidden Network]");
+            }
+            r.rssi = WiFi.RSSI(i);
+            r.type = 1; // WiFi AP
+            r.channel = WiFi.channel(i);
+            scanResultCount++;
+        }
+    }
+
+    WiFi.scanDelete();
+    wifiScanInProgress = false;
+    Serial.printf("[WIFI SCAN] Added %d WiFi networks\n", n);
+}
+
+void startWiFiStationScan() {
+    wifiStationCount = 0;
+    wifiStationScanActive = true;
+
+    // Set promiscuous mode callback
+    wifi_promiscuous_filter_t filter;
+    filter.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA;
+
+    esp_wifi_set_promiscuous_rx_cb(wifiPromiscuousCallback);
+    esp_wifi_set_promiscuous_filter(&filter);
+    esp_wifi_set_promiscuous(true);
+
+    Serial.println("[WIFI SCAN] Station detection started (promiscuous mode)");
+}
+
+void stopWiFiStationScan() {
+    esp_wifi_set_promiscuous(false);
+    wifiStationScanActive = false;
+
+    // Add detected stations to scan results
+    taskENTER_CRITICAL(&wifiMux);
+    for (int i = 0; i < wifiStationCount && scanResultCount < MAX_SCAN_RESULTS; i++) {
+        ScanResult& r = scanResults[scanResultCount];
+        snprintf(r.mac, sizeof(r.mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 wifiStations[i].mac[0], wifiStations[i].mac[1], wifiStations[i].mac[2],
+                 wifiStations[i].mac[3], wifiStations[i].mac[4], wifiStations[i].mac[5]);
+        snprintf(r.name, sizeof(r.name), "[WiFi Station]");
+        r.rssi = wifiStations[i].rssi;
+        r.type = 2; // WiFi Station
+        r.channel = 0;
+        scanResultCount++;
+    }
+    taskEXIT_CRITICAL(&wifiMux);
+
+    Serial.printf("[WIFI SCAN] Station detection complete - found %d stations\n", wifiStationCount);
+}
 
 // Error logging functions
 void logErrorToNVS(const char* errorType, const char* errorMsg) {
@@ -317,6 +524,8 @@ class DiscoveryCallbacks : public NimBLEAdvertisedDeviceCallbacks {
             r.name[0] = '\0';
         }
         r.rssi = d->getRSSI();
+        r.type = 0; // BLE device
+        r.channel = 0;
         scanResultCount++;
     }
 };
@@ -339,6 +548,7 @@ bool isValidMAC(const String& mac) {
 void saveConfiguration() {
     preferences.begin("tracker", false);
     preferences.putString("targetMAC", targetMAC);
+    preferences.putUChar("targetType", (uint8_t)targetType);
     preferences.putBool("buzzerEnabled", buzzerEnabled);
     preferences.putBool("ledEnabled", ledEnabled);
     preferences.end();
@@ -349,6 +559,7 @@ void saveConfiguration() {
 void loadConfiguration() {
     preferences.begin("tracker", true);
     targetMAC = preferences.getString("targetMAC", "");
+    targetType = (TargetType)preferences.getUChar("targetType", 0); // Default to BLE
     buzzerEnabled = preferences.getBool("buzzerEnabled", true);
     ledEnabled = preferences.getBool("ledEnabled", true);
     preferences.end();
@@ -357,6 +568,9 @@ void loadConfiguration() {
         targetMAC.toUpperCase(); // Ensure consistent case for comparison
         Serial.println("Configuration loaded from NVS");
         Serial.println("Target MAC: " + targetMAC);
+        Serial.print("Target Type: ");
+        Serial.println(targetType == TargetType::BLE ? "BLE" :
+                      targetType == TargetType::WIFI_AP ? "WiFi Network" : "WiFi Station");
     }
     Serial.println("Buzzer enabled: " + String(buzzerEnabled ? "Yes" : "No"));
     Serial.println("LED enabled: " + String(ledEnabled ? "Yes" : "No"));
@@ -461,24 +675,16 @@ String generateSignalPanel() {
 </div>)html";
 }
 
-// Generate MAC input section (single-line with live validation + BLE scan dropdown)
+// Generate MAC input section (single-line with live validation + unified scan dropdown)
 String generateMACInputSection(const String& placeholder) {
     String html = R"html(<div class="section"><h3>Target MAC Address</h3>
-<div class="scan-row">
-<button type="button" class="btn btn-scan btn-sm" onclick="startScan()">&#x1F4E1; Scan BLE Devices</button>
-<span class="scan-status" id="scanStatus">Tap scan to discover nearby BLE devices</span>
-</div>
-<select class="scan-select" id="scanDropdown" onchange="pickFromScan(this.value)">
-<option value="">-- select a device --</option>
-</select>
-<button type="submit" class="btn btn-save" id="trackBtn" style="display:none;width:100%;margin:8px 0">&#x1F3AF; Track Selected Device</button>
-<div class="or-divider" id="orDivider" style="display:none">&#x2015; or enter manually &#x2015;</div>
 <input class="mac-input" id="macInput" name="targetMAC" type="text" maxlength="17"
   autocomplete="off" autocorrect="off" spellcheck="false" placeholder=")html";
     html += placeholder;
     html += R"html(" value=")html";
     html += targetMAC;
     html += R"html("><div class="mac-hint neutral" id="macHint">Format: XX:XX:XX:XX:XX:XX</div>
+<input type="hidden" id="targetType" name="targetType" value="0">
 </div>)html";
     return html;
 }
@@ -667,52 +873,164 @@ var _scanPoll=null;
 function startScan(){
   var st=document.getElementById('scanStatus');
   var dd=document.getElementById('scanDropdown');
-  st.textContent='Starting scan...';
+  if(!st||!dd){return;}
+  st.textContent='⏳ Starting scan...';
+  st.style.color='yellow';
   dd.style.display='none';
   document.getElementById('orDivider').style.display='none';
-  fetch('/scan/start',{method:'POST'}).then(function(r){return r.json();}).then(function(d){
-    if(d.error){st.textContent='Error: '+d.error;return;}
-    st.textContent='Scanning for BLE devices (5s)...';
-    var elapsed=0;
-    if(_scanPoll)clearInterval(_scanPoll);
-    _scanPoll=setInterval(function(){
-      elapsed+=1;
-      fetch('/scan/results').then(function(r){return r.json();}).then(function(res){
-        st.textContent=res.scanning?'Scanning... ('+res.count+' found so far)':'Found '+res.count+' device(s)';
-        if(!res.scanning){
-          clearInterval(_scanPoll);_scanPoll=null;
-          populateScanDropdown(res.devices);
-        }
-      }).catch(function(){clearInterval(_scanPoll);_scanPoll=null;st.textContent='Scan error';});
-    },1000);
-  }).catch(function(){st.textContent='Failed to start scan. Device may be in tracking mode.';});
+  fetch('/scan/start',{method:'POST'})
+    .then(function(r){
+      st.textContent='📡 Server responded ('+r.status+'), parsing...';
+      return r.json();
+    })
+    .then(function(d){
+      if(d.error){
+        st.textContent='❌ Error: '+d.error;
+        st.style.color='red';
+        return;
+      }
+      st.textContent='✓ Scan started! Searching for devices...';
+      st.style.color='lime';
+      var elapsed=0;
+      if(_scanPoll)clearInterval(_scanPoll);
+      _scanPoll=setInterval(function(){
+        elapsed+=1;
+        fetch('/scan/results').then(function(r){return r.json();}).then(function(res){
+          if(res.scanning){
+            st.textContent='Scanning... '+res.count+' device'+(res.count===1?'':'s')+' found ('+Math.max(0,10-elapsed)+'s remaining)';
+          }
+          if(!res.scanning){
+            clearInterval(_scanPoll);_scanPoll=null;
+            populateScanDropdown(res.devices);
+          }
+        }).catch(function(){clearInterval(_scanPoll);_scanPoll=null;st.textContent='❌ Scan results error';st.style.color='red';});
+      },1000);
+    })
+    .catch(function(e){
+      st.textContent='❌ Failed to connect to /scan/start: '+e.message;
+      st.style.color='red';
+    });
 }
 function populateScanDropdown(devs){
   var dd=document.getElementById('scanDropdown');
   var od=document.getElementById('orDivider');
+  var st=document.getElementById('scanStatus');
   dd.innerHTML='<option value="">-- select a device --</option>';
-  if(!devs||!devs.length){document.getElementById('scanStatus').textContent='No BLE devices found nearby';return;}
+  if(!devs||!devs.length){st.textContent='No devices found nearby';dd.style.display='none';return;}
   // Sort by RSSI descending (strongest first)
   devs.sort(function(a,b){return b.rssi-a.rssi;});
+
+  // Store devices globally for AP station lookup
+  window._scannedDevices=devs;
+
+  // Group by type
+  var ble=[],wifi_ap=[],wifi_sta=[];
   devs.forEach(function(d){
-    var label=d.name?d.name+' ('+d.mac+')':d.mac;
-    label+=' ['+d.rssi+' dBm]';
-    var o=document.createElement('option');
-    o.value=d.mac;o.textContent=label;
-    dd.appendChild(o);
+    if(d.type===0)ble.push(d);
+    else if(d.type===1)wifi_ap.push(d);
+    else wifi_sta.push(d);
   });
+
+  function addGroup(arr,label,showStationsBtn){
+    if(!arr.length)return;
+    var og=document.createElement('optgroup');
+    og.label=label;
+    arr.forEach(function(d){
+      var displayLabel=d.name?d.name+' ('+d.mac+')':d.mac;
+      displayLabel+=' ['+d.rssi+' dBm]';
+      if(d.channel)displayLabel+=' Ch'+d.channel;
+      var o=document.createElement('option');
+      o.value=d.mac+'|'+d.type+(showStationsBtn?'|showstations':'');
+      o.textContent=displayLabel;
+      og.appendChild(o);
+    });
+    dd.appendChild(og);
+  }
+
+  addGroup(ble,'📱 BLE Devices',false);
+  addGroup(wifi_ap,'📡 WiFi Networks (click to see connected devices)',true);
+  addGroup(wifi_sta,'💻 WiFi Stations',false);
+
+  // Update status with breakdown
+  var statusParts=[];
+  if(ble.length)statusParts.push(ble.length+' BLE device'+(ble.length===1?'':'s'));
+  if(wifi_ap.length)statusParts.push(wifi_ap.length+' WiFi network'+(wifi_ap.length===1?'':'s'));
+  if(wifi_sta.length)statusParts.push(wifi_sta.length+' WiFi station'+(wifi_sta.length===1?'':'s'));
+  st.textContent='Found: '+statusParts.join(', ')+' - Select one below';
+
   dd.style.display='block';
   od.style.display='block';
 }
-function pickFromScan(mac){
-  if(!mac)return;
+function showAPStations(apMAC,apName){
+  var st=document.getElementById('scanStatus');
+  st.textContent='Loading devices connected to '+apName+'...';
+  fetch('/scan/ap-stations?bssid='+encodeURIComponent(apMAC)).then(function(r){return r.json();}).then(function(data){
+    if(data.count===0){
+      st.textContent='No devices found connected to this network';
+      showAlert('No devices currently connected to "'+apName+'".<br><br>This could mean:<br>• No devices are active<br>• Devices are in power-save mode<br>• Network has no clients');
+      return;
+    }
+    st.textContent='Found '+data.count+' device(s) on this network';
+    // Show stations in a modal or new dropdown
+    showStationsModal(apMAC,apName,data.stations);
+  }).catch(function(){st.textContent='Error loading connected devices';});
+}
+function showStationsModal(apMAC,apName,stations){
+  var msg='<strong>Devices connected to:</strong><br>'+apName+' ('+apMAC+')<br><br>';
+  msg+='<div style="text-align:left;max-height:300px;overflow-y:auto">';
+  stations.forEach(function(s){
+    msg+='<div style="padding:8px;margin:4px 0;background:rgba(100,100,255,0.1);border-radius:4px;cursor:pointer" onclick="selectStation(\''+s.mac+'\',2)">';
+    msg+='<strong>'+s.mac+'</strong><br>';
+    msg+='Signal: '+s.rssi+' dBm | Ch'+s.channel;
+    msg+='<br><small style="color:#4ecdc4">Click to track this device</small>';
+    msg+='</div>';
+  });
+  msg+='</div>';
+  showAlert(msg,null);
+}
+function selectStation(mac,type){
+  document.getElementById('modal').classList.remove('show');
   var inp=document.getElementById('macInput');
-  // Set directly - bypass the input event auto-formatter
+  var typeInp=document.getElementById('targetType');
   inp.value=mac.toUpperCase();
+  typeInp.value=type;
   inp.classList.remove('invalid');
   inp.classList.add('valid');
   var hint=document.getElementById('macHint');
-  hint.textContent='Selected from scan';
+  hint.textContent='Selected WiFi station from network scan';
+  hint.className='mac-hint ok';
+  document.getElementById('trackBtn').style.display='block';
+  document.getElementById('scanStatus').textContent='Station selected - ready to track';
+}
+function pickFromScan(val){
+  if(!val)return;
+  var parts=val.split('|');
+  var mac=parts[0];
+  var type=parseInt(parts[1]);
+  var showStations=parts[2]==='showstations';
+
+  if(showStations&&type===1){
+    // User selected a WiFi AP - show connected devices
+    var apName='';
+    if(window._scannedDevices){
+      var ap=window._scannedDevices.find(function(d){return d.mac===mac&&d.type===1;});
+      if(ap)apName=ap.name||ap.mac;
+    }
+    showAPStations(mac,apName);
+    return;
+  }
+
+  var inp=document.getElementById('macInput');
+  var typeInp=document.getElementById('targetType');
+
+  // Set directly - bypass the input event auto-formatter
+  inp.value=mac.toUpperCase();
+  typeInp.value=type;
+  inp.classList.remove('invalid');
+  inp.classList.add('valid');
+  var hint=document.getElementById('macHint');
+  var typeStr=type===0?'BLE device':(type===1?'WiFi network':'WiFi station');
+  hint.textContent='Selected '+typeStr+' from scan';
   hint.className='mac-hint ok';
   // Show the quick-track button
   document.getElementById('trackBtn').style.display='block';
@@ -738,13 +1056,24 @@ String generateConfigHTML() {
              rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5]);
 
     String html;
-    html.reserve(12288);
+    html.reserve(16384);
     html += generateHTMLHeader();
     html += generateHTMLStyles();
     html += R"html(</head><body class="dark-theme"><div class="container">)html";
     html += R"html(<h1>OUI-SPY FOXHUNT</h1>)html";
     html += R"html(<div class="info-banner">Set target MAC then tap <strong>Save &amp; Start Scanning</strong>. Signal panel updates live every second.</div>)html";
     html += generateSignalPanel();
+    html += R"html(<div class="section"><h3>Scan for Devices</h3>
+<div class="scan-row">
+<button type="button" class="btn btn-scan btn-sm" onclick="startScan()">&#x1F50D; Scan All Devices</button>
+<span class="scan-status" id="scanStatus">Tap scan to discover BLE devices, WiFi networks & stations</span>
+</div>
+<select class="scan-select" id="scanDropdown" onchange="pickFromScan(this.value)">
+<option value="">-- select a device --</option>
+</select>
+<button type="button" class="btn btn-save" id="trackBtn" style="display:none;width:100%;margin:8px 0" onclick="document.getElementById('saveForm').submit()">&#x1F3AF; Track Selected Device</button>
+<div class="or-divider" id="orDivider" style="display:none">&#x2015; or enter manually &#x2015;</div>
+</div>)html";
     html += R"html(<form id="saveForm" method="POST" action="/save">)html";
     html += generateMACInputSection(String(placeholder));
     html += generateSettingsToggles();
@@ -800,7 +1129,43 @@ void startConfigMode() {
     if (!serverStarted) {
     // Web server routes
     server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
-        request->send(200, "text/html", generateConfigHTML());
+        AsyncResponseStream *response = request->beginResponseStream("text/html");
+        response->print(generateHTMLHeader());
+        response->print(generateHTMLStyles());
+        response->print(F("</head><body class=\"dark-theme\"><div class=\"container\">"));
+        response->print(F("<h1>OUI-SPY FOXHUNT</h1>"));
+        response->print(F("<div class=\"info-banner\">Set target MAC then tap <strong>Save &amp; Start Scanning</strong>. Signal panel updates live every second.</div>"));
+        response->print(generateSignalPanel());
+
+        // Scan section (outside form)
+        response->print(F("<div class=\"section\"><h3>Scan for Devices</h3>"
+            "<div class=\"scan-row\">"
+            "<button type=\"button\" class=\"btn btn-scan btn-sm\" onclick=\"startScan()\">&#x1F50D; Scan All Devices</button>"
+            "<span class=\"scan-status\" id=\"scanStatus\">Tap scan to discover BLE devices, WiFi networks &amp; stations</span>"
+            "</div>"
+            "<select class=\"scan-select\" id=\"scanDropdown\" onchange=\"pickFromScan(this.value)\">"
+            "<option value=\"\">-- select a device --</option>"
+            "</select>"
+            "<button type=\"button\" class=\"btn btn-save\" id=\"trackBtn\" style=\"display:none;width:100%;margin:8px 0\" onclick=\"document.getElementById('saveForm').submit()\">&#x1F3AF; Track Selected Device</button>"
+            "<div class=\"or-divider\" id=\"orDivider\" style=\"display:none\">&#x2015; or enter manually &#x2015;</div>"
+            "</div>"));
+
+        // Form
+        response->print(F("<form id=\"saveForm\" method=\"POST\" action=\"/save\">"));
+
+        char placeholder[18];
+        uint8_t rnd[6];
+        esp_fill_random(rnd, sizeof(rnd));
+        snprintf(placeholder, sizeof(placeholder), "%02x:%02x:%02x:%02x:%02x:%02x",
+                 rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5]);
+        response->print(generateMACInputSection(String(placeholder)));
+        response->print(generateSettingsToggles());
+        response->print(generateButtons());
+        response->print(F("</form>"));
+        response->print(generateModal());
+        response->print(generateJavaScript());
+        response->print(F("</div></body></html>"));
+        request->send(response);
     });
 
     // Live status endpoint
@@ -850,11 +1215,22 @@ void startConfigMode() {
                 return;
             }
 
+            // Get target type (0=BLE, 1=WiFi AP, 2=WiFi Station)
+            if (request->hasParam("targetType", true)) {
+                uint8_t type = request->getParam("targetType", true)->value().toInt();
+                targetType = (TargetType)type;
+            } else {
+                targetType = TargetType::BLE; // Default to BLE if not specified
+            }
+
             // Process buzzer and LED toggles
             buzzerEnabled = request->hasParam("buzzerEnabled", true);
             ledEnabled = request->hasParam("ledEnabled", true);
 
             Serial.println("Received target MAC: " + targetMAC);
+            Serial.print("Target type: ");
+            Serial.println(targetType == TargetType::BLE ? "BLE" :
+                          targetType == TargetType::WIFI_AP ? "WiFi Network" : "WiFi Station");
             Serial.println("Buzzer enabled: " + String(buzzerEnabled ? "Yes" : "No"));
             Serial.println("LED enabled: " + String(ledEnabled ? "Yes" : "No"));
             saveConfiguration();
@@ -968,13 +1344,18 @@ void startConfigMode() {
         request->send(200, "text/plain", "Stopping scan and returning to config mode");
 
         if (currentMode == OperatingMode::TRACKING) {
-            // Stop BLE scanning first
-            if (pBLEScan) {
+            // Stop BLE scanning if applicable
+            if (targetType == TargetType::BLE && pBLEScan) {
                 pBLEScan->stop();
             }
 
-            // Deinitialize BLE to free resources
-            if (NimBLEDevice::getInitialized()) {
+            // Stop WiFi promiscuous mode if tracking WiFi station
+            if (targetType == TargetType::WIFI_STATION) {
+                esp_wifi_set_promiscuous(false);
+            }
+
+            // Deinitialize BLE to free resources if it was used
+            if (targetType == TargetType::BLE && NimBLEDevice::getInitialized()) {
                 NimBLEDevice::deinit(true);
             }
 
@@ -995,8 +1376,14 @@ void startConfigMode() {
             // Only print debug info if Serial is connected (non-blocking)
             if (Serial) {
                 Serial.println("\n=== STOPPING TRACKING MODE ===");
-                Serial.println("✓ BLE scanning stopped");
-                Serial.println("✓ BLE deinitialized");
+                if (targetType == TargetType::BLE) {
+                    Serial.println("✓ BLE scanning stopped");
+                    Serial.println("✓ BLE deinitialized");
+                } else if (targetType == TargetType::WIFI_AP) {
+                    Serial.println("✓ WiFi AP scanning stopped");
+                } else {
+                    Serial.println("✓ WiFi Station tracking stopped");
+                }
                 Serial.println("✓ Returned to configuration mode");
                 Serial.println("[DEBUG] Current mode after stop: CONFIG");
                 Serial.println("✓ Manual stop - config mode will stay active");
@@ -1007,21 +1394,33 @@ void startConfigMode() {
         }
     });
 
-    // BLE discovery scan: start
+    // BLE discovery scan: start (now includes WiFi scan)
     server.on("/scan/start", HTTP_POST, [](AsyncWebServerRequest *request){
+        Serial.println("[DEBUG] /scan/start endpoint called");
+        Serial.printf("[DEBUG] Current mode: %s\n", currentMode == OperatingMode::TRACKING ? "TRACKING" : "CONFIG");
+        Serial.printf("[DEBUG] Scan in progress: %s\n", scanInProgress ? "YES" : "NO");
         if (currentMode == OperatingMode::TRACKING) {
+            Serial.println("[DEBUG] Rejecting scan - device in TRACKING mode");
             request->send(409, "application/json", "{\"error\":\"Device is in tracking mode\"}");
             return;
         }
         if (scanInProgress) {
+            Serial.println("[DEBUG] Scan already running");
             request->send(200, "application/json", "{\"status\":\"already_running\"}");
             return;
         }
+        Serial.println("[DEBUG] Starting scan...");
         scanResultCount = 0;
         scanInProgress  = true;
         scanComplete    = false;
-        request->send(200, "application/json", "{\"status\":\"started\",\"duration\":5}");
-        Serial.println("[SCAN] BLE discovery scan started");
+
+        // Start WiFi network scan first
+        startWiFiNetworkScan();
+        // Start WiFi station detection
+        startWiFiStationScan();
+
+        request->send(200, "application/json", "{\"status\":\"started\",\"duration\":10}");
+        Serial.println("[SCAN] Comprehensive scan started (BLE + WiFi)");
     });
 
     // BLE discovery scan: results
@@ -1039,9 +1438,71 @@ void startConfigMode() {
             json += scanResults[i].name;
             json += "\",\"rssi\":";
             json += scanResults[i].rssi;
+            json += ",\"type\":";
+            json += scanResults[i].type;
+            json += ",\"channel\":";
+            json += scanResults[i].channel;
             json += "}";
         }
         json += "]}";
+        request->send(200, "application/json", json);
+    });
+
+    // Get stations connected to specific AP
+    server.on("/scan/ap-stations", HTTP_GET, [](AsyncWebServerRequest *request){
+        if (!request->hasParam("bssid")) {
+            request->send(400, "application/json", "{\"error\":\"Missing bssid parameter\"}");
+            return;
+        }
+
+        String targetBSSID = request->getParam("bssid")->value();
+        targetBSSID.toUpperCase();
+
+        // Parse BSSID string to bytes
+        uint8_t bssidBytes[6];
+        unsigned int temp[6];
+        if (sscanf(targetBSSID.c_str(), "%X:%X:%X:%X:%X:%X",
+                   &temp[0], &temp[1], &temp[2],
+                   &temp[3], &temp[4], &temp[5]) != 6) {
+            request->send(400, "application/json", "{\"error\":\"Invalid BSSID format\"}");
+            return;
+        }
+        for (int i = 0; i < 6; i++) {
+            bssidBytes[i] = (uint8_t)temp[i];
+        }
+
+        String json = "{\"bssid\":\"";
+        json += targetBSSID;
+        json += "\",\"stations\":[";
+
+        taskENTER_CRITICAL(&wifiMux);
+        int matchCount = 0;
+        for (int i = 0; i < wifiStationCount; i++) {
+            // Check if station is connected to this AP (no time limit - data from scan)
+            if (memcmp(wifiStations[i].bssid, bssidBytes, 6) == 0) {
+
+                if (matchCount > 0) json += ",";
+
+                json += "{\"mac\":\"";
+                char macStr[18];
+                snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
+                         wifiStations[i].mac[0], wifiStations[i].mac[1], wifiStations[i].mac[2],
+                         wifiStations[i].mac[3], wifiStations[i].mac[4], wifiStations[i].mac[5]);
+                json += macStr;
+                json += "\",\"rssi\":";
+                json += wifiStations[i].rssi;
+                json += ",\"channel\":";
+                json += wifiStations[i].channel;
+                json += "}";
+                matchCount++;
+            }
+        }
+        taskEXIT_CRITICAL(&wifiMux);
+
+        json += "],\"count\":";
+        json += matchCount;
+        json += "}";
+
         request->send(200, "application/json", json);
     });
 
@@ -1077,6 +1538,7 @@ void startConfigMode() {
 class MyAdvertisedDeviceCallbacks: public NimBLEAdvertisedDeviceCallbacks {
     void onResult(NimBLEAdvertisedDevice* advertisedDevice) {
         if (currentMode != OperatingMode::TRACKING || !advertisedDevice) return;
+        if (targetType != TargetType::BLE) return; // Only process if tracking BLE
 
         String deviceMAC = advertisedDevice->getAddress().toString().c_str();
         deviceMAC.toUpperCase();
@@ -1109,6 +1571,61 @@ class MyAdvertisedDeviceCallbacks: public NimBLEAdvertisedDeviceCallbacks {
     }
 };
 
+// WiFi tracking for AP and Station targets
+void updateWiFiTracking() {
+    if (currentMode != OperatingMode::TRACKING) return;
+    if (targetType == TargetType::BLE) return; // Only for WiFi targets
+
+    if (targetType == TargetType::WIFI_AP) {
+        // Scan for specific WiFi network
+        int n = WiFi.scanComplete();
+        if (n == WIFI_SCAN_FAILED || n >= 0) {
+            // Previous scan complete or failed, start new one
+            WiFi.scanDelete();
+            WiFi.scanNetworks(true, false, false, 100); // Quick async scan
+        } else if (n == WIFI_SCAN_RUNNING) {
+            // Check results while scanning
+            n = WiFi.scanComplete();
+            if (n > 0) {
+                for (int i = 0; i < n; i++) {
+                    String bssid = WiFi.BSSIDstr(i);
+                    bssid.toUpperCase();
+                    if (bssid == targetMAC) {
+                        int rssi = WiFi.RSSI(i);
+                        if (rssi >= -100 && rssi <= 0) {
+                            currentRSSI = rssi;
+                            lastTargetSeen = millis();
+                            targetDetected = true;
+                            if (!newTargetDetected) newTargetDetected = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    } else if (targetType == TargetType::WIFI_STATION) {
+        // Check promiscuous mode captures for target station
+        taskENTER_CRITICAL(&wifiMux);
+        for (int i = 0; i < wifiStationCount; i++) {
+            char macStr[18];
+            snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
+                     wifiStations[i].mac[0], wifiStations[i].mac[1], wifiStations[i].mac[2],
+                     wifiStations[i].mac[3], wifiStations[i].mac[4], wifiStations[i].mac[5]);
+
+            if (String(macStr) == targetMAC) {
+                if (millis() - wifiStations[i].lastSeen < 2000) { // Recent detection
+                    currentRSSI = wifiStations[i].rssi;
+                    lastTargetSeen = millis();
+                    targetDetected = true;
+                    if (!newTargetDetected) newTargetDetected = true;
+                }
+                break;
+            }
+        }
+        taskEXIT_CRITICAL(&wifiMux);
+    }
+}
+
 // Start tracking mode
 void startTrackingMode() {
     Serial.println("[DEBUG] startTrackingMode() called");
@@ -1138,50 +1655,77 @@ void startTrackingMode() {
     Serial.println("=== STARTING FOXHUNT TRACKING MODE ===");
     Serial.print("Target MAC: ");
     Serial.println(targetMAC);
+    Serial.print("Target Type: ");
+    Serial.println(targetType == TargetType::BLE ? "BLE" :
+                  targetType == TargetType::WIFI_AP ? "WiFi Network" : "WiFi Station");
     Serial.println("Web interface: http://" + WiFi.softAPIP().toString());
     Serial.println("==============================\n");
 
-    // Stop any running scan before (re)initializing to avoid double-start crash
-    if (pBLEScan != nullptr && NimBLEDevice::getInitialized()) {
-        pBLEScan->stop();
-    }
+    // Initialize tracking based on target type
+    if (targetType == TargetType::BLE) {
+        // BLE tracking setup
+        // Stop any running scan before (re)initializing to avoid double-start crash
+        if (pBLEScan != nullptr && NimBLEDevice::getInitialized()) {
+            pBLEScan->stop();
+        }
 
-    // Initialize BLE with error handling
-    if (!NimBLEDevice::getInitialized()) {
-        NimBLEDevice::init("");
+        // Initialize BLE with error handling
         if (!NimBLEDevice::getInitialized()) {
-            Serial.println("ERROR: BLE initialization failed!");
+            NimBLEDevice::init("");
+            if (!NimBLEDevice::getInitialized()) {
+                Serial.println("ERROR: BLE initialization failed!");
+                return;
+            }
+        }
+
+        // Set maximum TX power for better range
+        NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+
+        // Configure BLE scan
+        pBLEScan = NimBLEDevice::getScan();
+        if (!pBLEScan) {
+            Serial.println("ERROR: Failed to get BLE scan object!");
             return;
         }
+
+        static MyAdvertisedDeviceCallbacks bleCallbacks;
+        pBLEScan->setAdvertisedDeviceCallbacks(&bleCallbacks);
+        // 70ms interval / 60ms window = ~87% BLE duty cycle.
+        // Single-device foxhunting, one WiFi client (1 req/sec) — 13% WiFi time is sufficient.
+        // Yields ~14 RSSI readings/sec for sharp directional sensing.
+        pBLEScan->setInterval(112);   // 70ms (units of 0.625ms)
+        pBLEScan->setWindow(96);      // 60ms scan window
+        pBLEScan->setActiveScan(true);
+        pBLEScan->setDuplicateFilter(false);
+
+        // Start continuous scanning
+        if (!pBLEScan->start(0, nullptr, false)) {
+            Serial.println("ERROR: Failed to start BLE scanning!");
+            return;
+        }
+
+        Serial.println("✓ BLE tracking started!");
     }
-
-    // Set maximum TX power for better range
-    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
-
-    // Configure BLE scan
-    pBLEScan = NimBLEDevice::getScan();
-    if (!pBLEScan) {
-        Serial.println("ERROR: Failed to get BLE scan object!");
-        return;
+    else if (targetType == TargetType::WIFI_AP) {
+        // WiFi AP tracking - use periodic scanning
+        WiFi.mode(WIFI_AP_STA); // Enable both modes
+        WiFi.scanNetworks(true, false, false, 100); // Start first async scan
+        Serial.println("✓ WiFi AP tracking started!");
     }
+    else if (targetType == TargetType::WIFI_STATION) {
+        // WiFi Station tracking - use promiscuous mode
+        WiFi.mode(WIFI_AP_STA);
+        wifiStationCount = 0;
 
-    static MyAdvertisedDeviceCallbacks bleCallbacks;
-    pBLEScan->setAdvertisedDeviceCallbacks(&bleCallbacks);
-    // 70ms interval / 60ms window = ~87% BLE duty cycle.
-    // Single-device foxhunting, one WiFi client (1 req/sec) — 13% WiFi time is sufficient.
-    // Yields ~14 RSSI readings/sec for sharp directional sensing.
-    pBLEScan->setInterval(112);   // 70ms (units of 0.625ms)
-    pBLEScan->setWindow(96);      // 60ms scan window
-    pBLEScan->setActiveScan(true);
-    pBLEScan->setDuplicateFilter(false);
+        wifi_promiscuous_filter_t filter;
+        filter.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA;
 
-    // Start continuous scanning
-    if (!pBLEScan->start(0, nullptr, false)) {
-        Serial.println("ERROR: Failed to start BLE scanning!");
-        return;
+        esp_wifi_set_promiscuous_rx_cb(wifiPromiscuousCallback);
+        esp_wifi_set_promiscuous_filter(&filter);
+        esp_wifi_set_promiscuous(true);
+
+        Serial.println("✓ WiFi Station tracking started (promiscuous mode)!");
     }
-
-    Serial.println("✓ FOXHUNT REALTIME tracking started!");
 
     // Queue startup ready signal (non-blocking)
     startBeepSequence(SEQ_ASCENDING);
@@ -1290,11 +1834,15 @@ void loop() {
         return;
     }
 
-    // Handle BLE discovery scan (config mode, triggered by /scan/start)
+    // Handle comprehensive discovery scan (config mode, triggered by /scan/start)
     if (scanInProgress && currentMode == OperatingMode::CONFIG) {
         static bool scanStarted = false;
+        static unsigned long scanStartTime = 0;
+
         if (!scanStarted) {
             scanStarted = true;
+            scanStartTime = millis();
+
             // Init BLE if needed (leave initialized after scan - deinit causes crash)
             if (!NimBLEDevice::getInitialized()) NimBLEDevice::init("");
             pBLEScan = NimBLEDevice::getScan();
@@ -1306,20 +1854,36 @@ void loop() {
                 pBLEScan->setWindow(64);
                 pBLEScan->setActiveScan(true);
                 pBLEScan->setDuplicateFilter(false);
-                pBLEScan->start(5, [](NimBLEScanResults r){
-                    // Do NOT call deinit here or from main loop - crashes the BLE task.
-                    // BLE stays initialized so startTrackingMode() can reuse it.
-                    Serial.printf("[SCAN] Complete: %d devices found\n", scanResultCount);
-                    pBLEScan       = nullptr;
-                    scanInProgress = false;
-                    scanComplete   = true;
+                pBLEScan->start(8, [](NimBLEScanResults r){
+                    // BLE scan complete callback
+                    Serial.printf("[SCAN] BLE complete: %d BLE devices found\n", scanResultCount);
+                    pBLEScan = nullptr;
                 }, false);
-                Serial.println("[SCAN] BLE discovery scan running (5s)...");
+                Serial.println("[SCAN] Comprehensive scan running (10s) - BLE + WiFi...");
             } else {
                 scanInProgress = false;
                 scanStarted    = false;
             }
         }
+
+        // Check WiFi network scan progress
+        if (wifiScanInProgress) {
+            int n = WiFi.scanComplete();
+            if (n >= 0) {
+                addWiFiScanResultsToList();
+            }
+        }
+
+        // Stop WiFi station scan after 10 seconds total
+        if (scanStarted && (millis() - scanStartTime >= 10000)) {
+            if (wifiStationScanActive) {
+                stopWiFiStationScan();
+            }
+            scanInProgress = false;
+            scanComplete = true;
+            Serial.printf("[SCAN] All scans complete: %d total devices found\n", scanResultCount);
+        }
+
         // Reset flag when scan finishes so a second scan works
         if (!scanInProgress && scanStarted) {
             scanStarted = false;
@@ -1356,6 +1920,11 @@ void loop() {
         }
     }
     else if (currentMode == OperatingMode::TRACKING) {
+        // Update WiFi tracking if applicable
+        if (targetType != TargetType::BLE) {
+            updateWiFiTracking();
+        }
+
         // Handle target detection messages (reduced serial spam)
         if (newTargetDetected) {
             newTargetDetected = false;
